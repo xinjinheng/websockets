@@ -64,7 +64,7 @@ class ClientConnection(Connection):
 
     """
 
-    def __init__(
+    def __init__(self, protocol: ClientProtocol, *, ping_interval: float | None = 20, ping_timeout: float | None = 20, close_timeout: float | None = 10, recv_timeout: float | None = None, send_timeout: float | None = None, max_queue: int | None | tuple[int | None, int | None] = 16, write_limit: int | tuple[int, int | None] = 2**15) -> None: self.protocol: ClientProtocol super().__init__(protocol, ping_interval=ping_interval, ping_timeout=ping_timeout, close_timeout=close_timeout, recv_timeout=recv_timeout, send_timeout=send_timeout, max_queue=max_queue, write_limit=write_limit) self.response_rcvd: asyncio.Future[None] = self.loop.create_future()
         self,
         protocol: ClientProtocol,
         *,
@@ -316,6 +316,8 @@ class connect:
         ping_interval: float | None = 20,
         ping_timeout: float | None = 20,
         close_timeout: float | None = 10,
+        recv_timeout: float | None = None,
+        send_timeout: float | None = None,
         # Limits
         max_size: int | None | tuple[int | None, int | None] = 2**20,
         max_queue: int | None | tuple[int | None, int | None] = 16,
@@ -359,6 +361,8 @@ class connect:
                 ping_interval=ping_interval,
                 ping_timeout=ping_timeout,
                 close_timeout=close_timeout,
+                recv_timeout=recv_timeout,
+                send_timeout=send_timeout,
                 max_queue=max_queue,
                 write_limit=write_limit,
             )

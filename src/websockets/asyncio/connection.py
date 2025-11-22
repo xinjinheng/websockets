@@ -56,6 +56,8 @@ class Connection(asyncio.Protocol):
         ping_interval: float | None = 20,
         ping_timeout: float | None = 20,
         close_timeout: float | None = 10,
+        recv_timeout: float | None = None,
+        send_timeout: float | None = None,
         max_queue: int | None | tuple[int | None, int | None] = 16,
         write_limit: int | tuple[int, int | None] = 2**15,
     ) -> None:
@@ -63,6 +65,8 @@ class Connection(asyncio.Protocol):
         self.ping_interval = ping_interval
         self.ping_timeout = ping_timeout
         self.close_timeout = close_timeout
+        self.recv_timeout = recv_timeout
+        self.send_timeout = send_timeout
         self.max_queue: tuple[int | None, int | None]
         if isinstance(max_queue, int) or max_queue is None:
             self.max_queue = (max_queue, None)
@@ -302,7 +306,14 @@ class Connection(asyncio.Protocol):
 
         """
         try:
-            return await self.recv_messages.get(decode)
+            if self.recv_timeout is None:
+                return await self.recv_messages.get(decode)
+            else:
+                return await asyncio.wait_for(self.recv_messages.get(decode), timeout=self.recv_timeout)
+        except asyncio.TimeoutError:
+            # Close the connection due to timeout
+            await self.close(code=CloseCode.GOING_AWAY, reason="Receive timeout")
+            raise ConnectionClosedError(self.protocol.close_code, self.protocol.close_reason)
         except EOFError:
             pass
             # fallthrough
@@ -918,7 +929,21 @@ class Connection(asyncio.Protocol):
                 # Write outgoing data to the socket and enforce flow control.
                 try:
                     self.send_data()
-                    await self.drain()
+                    if self.send_timeout is not None:
+                        await asyncio.wait_for(self.drain(), timeout=self.send_timeout)
+                    else:
+                        await self.drain()
+                except asyncio.TimeoutError:
+                    if self.debug:
+                        self.logger.debug("! send timed out", exc_info=True)
+                    # Close the connection on send timeout
+                    self.close_transport()
+                    wait_for_close = False
+                    raise_close_exc = True
+                    original_exc = ConnectionClosedError(
+                        self.protocol.close_code,
+                        "send timed out"
+                    )
                 except Exception as exc:
                     if self.debug:
                         self.logger.debug("! error while sending data", exc_info=True)

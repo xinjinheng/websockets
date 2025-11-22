@@ -155,13 +155,14 @@ class WebSocketCommonProtocol(asyncio.Protocol):
     is_client: bool
     side: str = "undefined"
 
-    def __init__(
-        self,
+    def __init__(self,
         *,
         logger: LoggerLike | None = None,
         ping_interval: float | None = 20,
         ping_timeout: float | None = 20,
         close_timeout: float | None = None,
+        recv_timeout: float | None = None,
+        send_timeout: float | None = None,
         max_size: int | None = 2**20,
         max_queue: int | None = 2**5,
         read_limit: int = 2**16,
@@ -195,6 +196,8 @@ class WebSocketCommonProtocol(asyncio.Protocol):
         self.ping_interval = ping_interval
         self.ping_timeout = ping_timeout
         self.close_timeout = close_timeout
+        self.recv_timeout = recv_timeout
+        self.send_timeout = send_timeout
         self.max_size = max_size
         self.max_queue = max_queue
         self.read_limit = read_limit
@@ -533,10 +536,24 @@ class WebSocketCommonProtocol(asyncio.Protocol):
             try:
                 # If asyncio.wait() is canceled, it doesn't cancel
                 # pop_message_waiter and self.transfer_data_task.
-                await asyncio.wait(
-                    [pop_message_waiter, self.transfer_data_task],
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
+                if self.recv_timeout is None:
+                    await asyncio.wait(
+                        [pop_message_waiter, self.transfer_data_task],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                else:
+                    done, pending = await asyncio.wait(
+                        [pop_message_waiter, self.transfer_data_task],
+                        timeout=self.recv_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        # Cancel pending tasks
+                        for task in pending:
+                            task.cancel()
+                        # Close the connection due to timeout
+                        await self.close(code=CloseCode.GOING_AWAY, reason="Receive timeout")
+                        raise ConnectionClosedError(self.close_code, self.close_reason)
             finally:
                 self._pop_message_waiter = None
 
@@ -1184,7 +1201,15 @@ class WebSocketCommonProtocol(asyncio.Protocol):
                 f"Cannot write to a WebSocket in the {self.state.name} state"
             )
         self.write_frame_sync(fin, opcode, data)
-        await self.drain()
+        if self.send_timeout is None:
+            await self.drain()
+        else:
+            try:
+                await asyncio.wait_for(self.drain(), timeout=self.send_timeout)
+            except asyncio.TimeoutError:
+                # Close the connection due to timeout
+                await self.close(code=CloseCode.GOING_AWAY, reason="Send timeout")
+                raise ConnectionClosedError(self.close_code, self.close_reason)
 
     async def write_close_frame(
         self, close: Close, data: BytesLike | None = None
