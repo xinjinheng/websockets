@@ -14,6 +14,7 @@ import uuid
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Iterable, Mapping
 from typing import Any, Callable, Deque, cast
+from threading import RLock
 
 from ..asyncio.compatibility import asyncio_timeout
 from ..datastructures import Headers
@@ -234,7 +235,7 @@ class WebSocketCommonProtocol(asyncio.Protocol):
         # are shared between the client-side and the server-side.
         # Subclasses implement the opening handshake and, on success, execute
         # :meth:`connection_open` to change the state to OPEN.
-        self.state = State.CONNECTING
+        self._state = State.CONNECTING
         if self.debug:
             self.logger.debug("= connection is CONNECTING")
 
@@ -295,8 +296,92 @@ class WebSocketCommonProtocol(asyncio.Protocol):
         # Task sending keepalive pings.
         self.keepalive_ping_task: asyncio.Task[None]
 
+        # State lock to ensure thread/coroutine safety
+        self._state_lock = RLock()
+
+        # Resource tracker to manage allocated resources
+        self._resource_tracker = {}
+
+        # I/O operation history for exception context
+        self._io_history = collections.deque(maxlen=10)
+
+    def _safe_cleanup(self) -> None:
+        """
+        Safely release all resources held by this protocol instance.
+        This method is thread-safe and can be called multiple times.
+        """
+        with self._state_lock:
+            # Cancel all running tasks
+            for task_name in ['transfer_data_task', 'keepalive_ping_task']:
+                task = getattr(self, task_name, None)
+                if task is not None and not task.done():
+                    task.cancel()
+
+            # Close the connection if it's still open
+            if self.state != State.CLOSED:
+                try:
+                    self._set_state(State.CLOSED)
+                except Exception:
+                    pass
+
+            # Clear all pending futures and waiters
+            for waiter_name in [
+                '_pop_message_waiter', '_put_message_waiter',
+                '_fragmented_message_waiter', '_drain_waiter'
+            ]:
+                waiter = getattr(self, waiter_name, None)
+                if waiter is not None and not waiter.done():
+                    try:
+                        waiter.set_exception(asyncio.CancelledError())
+                    except Exception:
+                        pass
+
+            # Clear all pings
+            self.pings.clear()
+
+            # Clear the messages queue
+            self.messages.clear()
+
+            # Clear I/O history
+            self._io_history.clear()
+
+    def __del__(self) -> None:
+        """
+        Finalizer that ensures resources are released when the instance is garbage collected.
+        """
+        self._safe_cleanup()
+
         # Task closing the TCP connection.
         self.close_connection_task: asyncio.Task[None]
+
+    @property
+    def state(self) -> State:
+        """Current state of the WebSocket connection."""
+        with self._state_lock:
+            return self._state
+
+    def _set_state(self, new_state: State) -> None:
+        """Set the state of the WebSocket connection in a thread-safe way."""
+        with self._state_lock:
+            old_state = self._state
+            self._state = new_state
+            if self.debug:
+                self.logger.debug("= connection is %s (was %s)", new_state.name, old_state.name)
+
+    def _track_resource(self, name: str, resource: Any) -> None:
+        """Track an allocated resource for later cleanup."""
+        with self._state_lock:
+            self._resource_tracker[name] = resource
+
+    def _untrack_resource(self, name: str) -> Any | None:
+        """Untrack a resource and return it."""
+        with self._state_lock:
+            return self._resource_tracker.pop(name, None)
+
+    def _add_io_history(self, operation: str, data_length: int = 0) -> None:
+        """Add an I/O operation to the history for exception context."""
+        timestamp = time.time()
+        self._io_history.append((timestamp, operation, data_length))
 
     # Copied from asyncio.FlowControlMixin
     async def _drain_helper(self) -> None:  # pragma: no cover
@@ -336,9 +421,7 @@ class WebSocketCommonProtocol(asyncio.Protocol):
         """
         # 4.1. The WebSocket Connection is Established.
         assert self.state is State.CONNECTING
-        self.state = State.OPEN
-        if self.debug:
-            self.logger.debug("= connection is OPEN")
+        self._set_state(State.OPEN)
         # Start the task that receives incoming WebSocket messages.
         self.transfer_data_task = self.loop.create_task(self.transfer_data())
         # Start the task that sends pings at regular intervals.
@@ -1200,9 +1283,7 @@ class WebSocketCommonProtocol(asyncio.Protocol):
         # avoid sending two frames in case of concurrent calls.
         if self.state is State.OPEN:
             # 7.1.3. The WebSocket Closing Handshake is Started
-            self.state = State.CLOSING
-            if self.debug:
-                self.logger.debug("= connection is CLOSING")
+            self._set_state(State.CLOSING)
 
             self.close_sent = close
             if self.close_rcvd is not None:
@@ -1408,9 +1489,7 @@ class WebSocketCommonProtocol(asyncio.Protocol):
 
             # This duplicates a few lines of code from write_close_frame().
 
-            self.state = State.CLOSING
-            if self.debug:
-                self.logger.debug("= connection is CLOSING")
+            self._set_state(State.CLOSING)
 
             # If self.close_rcvd was set, the connection state would be
             # CLOSING. Therefore self.close_rcvd isn't set and we don't
@@ -1470,9 +1549,7 @@ class WebSocketCommonProtocol(asyncio.Protocol):
         7.1.4. The WebSocket Connection is Closed.
 
         """
-        self.state = State.CLOSED
-        if self.debug:
-            self.logger.debug("= connection is CLOSED")
+        self._set_state(State.CLOSED)
 
         self.abort_pings()
 

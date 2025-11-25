@@ -67,6 +67,9 @@ __all__ = [
     "PayloadTooBig",
     "InvalidState",
     "ConcurrencyError",
+    "ConnectionPingTimeout",
+    "BackpressureOverflowError",
+    "ParserStateCorruptionError",
 ]
 
 
@@ -159,6 +162,29 @@ class ConnectionClosedError(ConnectionClosed):
 
     A close frame with a code other than 1000 (OK) or 1001 (going away) was
     received or sent, or the closing handshake didn't complete properly.
+
+    """
+
+
+class ConnectionPingTimeout(ConnectionClosedError):
+    """
+    Raised when a ping frame is sent but no corresponding pong frame is
+    received within the configured timeout, even after retries.
+
+    """
+
+
+class BackpressureOverflowError(WebSocketException):
+    """
+    Raised when the send buffer is full and cannot be cleared by discarding
+    the oldest frame.
+
+    """
+
+
+class ParserStateCorruptionError(ProtocolError):
+    """
+    Raised when the frame parser detects an invalid state transition.
 
     """
 
