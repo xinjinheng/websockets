@@ -13,7 +13,8 @@ import traceback
 import uuid
 import warnings
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Iterable, Mapping
-from typing import Any, Callable, Deque, cast
+from typing import Any, Callable, Deque, Dict, List, Optional, cast
+from threading import RLock
 
 from ..asyncio.compatibility import asyncio_timeout
 from ..datastructures import Headers
@@ -234,7 +235,7 @@ class WebSocketCommonProtocol(asyncio.Protocol):
         # are shared between the client-side and the server-side.
         # Subclasses implement the opening handshake and, on success, execute
         # :meth:`connection_open` to change the state to OPEN.
-        self.state = State.CONNECTING
+        self._state = State.CONNECTING
         if self.debug:
             self.logger.debug("= connection is CONNECTING")
 
@@ -298,6 +299,16 @@ class WebSocketCommonProtocol(asyncio.Protocol):
         # Task closing the TCP connection.
         self.close_connection_task: asyncio.Task[None]
 
+        # State lock for thread/coroutine-safe state changes
+        self._state_lock = RLock()
+
+        # Resource tracker for tracking allocated resources
+        self._resource_tracker: Dict[str, Any] = {
+            'tasks': [],
+            'buffers': [],
+            'other': []
+        }
+
     # Copied from asyncio.FlowControlMixin
     async def _drain_helper(self) -> None:  # pragma: no cover
         if self.connection_lost_waiter.done():
@@ -327,6 +338,40 @@ class WebSocketCommonProtocol(asyncio.Protocol):
                 await asyncio.sleep(0)
         await self._drain_helper()
 
+    def _set_state(self, new_state: State) -> None:
+        """
+        Set the connection state in a thread/coroutine-safe manner.
+
+        Args:
+            new_state: The new state to set.
+
+        """
+        with self._state_lock:
+            if self.debug:
+                self.logger.debug("= connection is %s", new_state.name)
+            self._state = new_state
+
+    @property
+    def state(self) -> State:
+        """
+        Get the connection state in a thread/coroutine-safe manner.
+
+        """
+        with self._state_lock:
+            return self._state
+
+    @state.setter
+    def state(self, new_state: State) -> None:
+        """
+        Set the connection state (deprecated - use _set_state instead).
+
+        Args:
+            new_state: The new state to set.
+
+        """
+        warnings.warn("Direct state assignment is deprecated - use _set_state instead", DeprecationWarning)
+        self._set_state(new_state)
+
     def connection_open(self) -> None:
         """
         Callback when the WebSocket opening handshake completes.
@@ -336,15 +381,18 @@ class WebSocketCommonProtocol(asyncio.Protocol):
         """
         # 4.1. The WebSocket Connection is Established.
         assert self.state is State.CONNECTING
-        self.state = State.OPEN
+        self._set_state(State.OPEN)
         if self.debug:
             self.logger.debug("= connection is OPEN")
         # Start the task that receives incoming WebSocket messages.
         self.transfer_data_task = self.loop.create_task(self.transfer_data())
+        self._resource_tracker['tasks'].append(self.transfer_data_task)
         # Start the task that sends pings at regular intervals.
         self.keepalive_ping_task = self.loop.create_task(self.keepalive_ping())
+        self._resource_tracker['tasks'].append(self.keepalive_ping_task)
         # Start the task that eventually closes the TCP connection.
         self.close_connection_task = self.loop.create_task(self.close_connection())
+        self._resource_tracker['tasks'].append(self.close_connection_task)
 
     @property
     def host(self) -> str | None:
@@ -1547,6 +1595,7 @@ def broadcast(
     websockets: Iterable[WebSocketCommonProtocol],
     message: DataLike,
     raise_exceptions: bool = False,
+    task_timeout: float = 5.0,
 ) -> None:
     """
     Broadcast a message to several WebSocket connections.
@@ -1603,6 +1652,10 @@ def broadcast(
 
     opcode, data = prepare_data(message)
 
+    # Create a list to hold tasks for each connection
+    tasks = []
+    loop = asyncio.get_event_loop()
+
     for websocket in websockets:
         if websocket.state is not State.OPEN:
             continue
@@ -1617,18 +1670,31 @@ def broadcast(
                 )
             continue
 
-        try:
-            websocket.write_frame_sync(True, opcode, data)
-        except Exception as write_exception:
-            if raise_exceptions:
-                exception = RuntimeError("failed to write message")
-                exception.__cause__ = write_exception
-                exceptions.append(exception)
-            else:
-                websocket.logger.warning(
-                    "skipped broadcast: failed to write message: %s",
-                    traceback.format_exception_only(write_exception)[0].strip(),
-                )
+        # Create a task for each connection to isolate failures
+        async def send_message(ws: WebSocketCommonProtocol) -> None:
+            try:
+                # Set a timeout for the send operation
+                async with asyncio_timeout(task_timeout):
+                    ws.write_frame_sync(True, opcode, data)
+                    # Drain the buffer to ensure the message is sent
+                    await ws.drain()
+            except Exception as write_exception:
+                if raise_exceptions:
+                    exception = RuntimeError("failed to write message")
+                    exception.__cause__ = write_exception
+                    exceptions.append(exception)
+                else:
+                    ws.logger.warning(
+                        "skipped broadcast: failed to write message: %s",
+                        traceback.format_exception_only(write_exception)[0].strip(),
+                    )
+
+        # Add the task to the list
+        tasks.append(loop.create_task(send_message(websocket)))
+
+    # Wait for all tasks to complete
+    if tasks:
+        loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
 
     if raise_exceptions and exceptions:
         raise ExceptionGroup("skipped broadcast", exceptions)

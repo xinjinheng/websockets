@@ -68,6 +68,15 @@ SEND_EOF = b""
 """Sentinel signaling that the TCP connection must be half-closed."""
 
 
+class FrameParserState(enum.IntEnum):
+    """States for the WebSocket frame parser."""
+
+    INIT = 0
+    READING_HEADER = 1
+    READING_PAYLOAD = 2
+    FINISHED = 3
+
+
 class Protocol:
     """
     Sans-I/O implementation of a WebSocket connection.
@@ -156,6 +165,7 @@ class Protocol:
         self.parser = self.parse()
         next(self.parser)  # start coroutine
         self.parser_exc: Exception | None = None
+        self.parser_state = FrameParserState.INIT
 
     @property
     def state(self) -> State:
@@ -581,6 +591,13 @@ class Protocol:
                     # connection isn't closed cleanly.
                     raise EOFError("unexpected end of stream")
 
+                # Validate parser state transition
+                if self.parser_state != FrameParserState.INIT:
+                    raise ParserStateCorruptionError(
+                        f"Unexpected parser state transition: {self.parser_state.name} -> INIT"
+                    )
+                self.parser_state = FrameParserState.READING_HEADER
+
                 max_size = None
 
                 if self.max_message_size is not None:
@@ -605,33 +622,53 @@ class Protocol:
                     extensions=self.extensions,
                 )
 
+                self.parser_state = FrameParserState.FINISHED
+
                 if self.debug:
                     self.logger.debug("< %s", frame)
 
                 self.recv_frame(frame)
 
+                self.parser_state = FrameParserState.INIT
+
+        except ParserStateCorruptionError as exc:
+            self.fail(CloseCode.PROTOCOL_ERROR, str(exc))
+            self.parser_exc = exc
+            # Reset parser state
+            self.parser_state = FrameParserState.INIT
+
         except ProtocolError as exc:
             self.fail(CloseCode.PROTOCOL_ERROR, str(exc))
             self.parser_exc = exc
+            # Reset parser state
+            self.parser_state = FrameParserState.INIT
 
         except EOFError as exc:
             self.fail(CloseCode.ABNORMAL_CLOSURE, str(exc))
             self.parser_exc = exc
+            # Reset parser state
+            self.parser_state = FrameParserState.INIT
 
         except UnicodeDecodeError as exc:
             self.fail(CloseCode.INVALID_DATA, f"{exc.reason} at position {exc.start}")
             self.parser_exc = exc
+            # Reset parser state
+            self.parser_state = FrameParserState.INIT
 
         except PayloadTooBig as exc:
             exc.set_current_size(self.current_size)
             self.fail(CloseCode.MESSAGE_TOO_BIG, str(exc))
             self.parser_exc = exc
+            # Reset parser state
+            self.parser_state = FrameParserState.INIT
 
         except Exception as exc:
             self.logger.error("parser failed", exc_info=True)
             # Don't include exception details, which may be security-sensitive.
             self.fail(CloseCode.INTERNAL_ERROR)
             self.parser_exc = exc
+            # Reset parser state
+            self.parser_state = FrameParserState.INIT
 
         # During an abnormal closure, execution ends here after catching an
         # exception. At this point, fail() replaced parse() by discard().
